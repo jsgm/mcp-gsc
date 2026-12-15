@@ -1,7 +1,15 @@
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 
+/** Workers rate limiting binding (declared here so it doesn't depend on the workers-types version). */
+export interface RateLimiter {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface Env {
   OAUTH_KV: KVNamespace;
+
+  // Rate limit for POST /register (see wrangler.jsonc). Optional: if missing, no limit is applied.
+  REGISTER_LIMITER?: RateLimiter;
 
   // Google
   GSC_SERVICE_ACCOUNT_JSON: string;

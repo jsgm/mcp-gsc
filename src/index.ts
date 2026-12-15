@@ -13,6 +13,7 @@ const OAuthProvider = ((oauthProvider as any).OAuthProvider ?? (oauthProvider as
 ) => Required<Pick<ExportedHandler<Env>, "fetch">>;
 
 const MCP_PATH = "/mcp";
+const REGISTER_PATH = "/register";
 
 /** Protected MCP endpoint (Streamable HTTP). Only reached with a valid OAuth token. */
 const mcpHandler = {
@@ -38,7 +39,7 @@ function providerFor(origin: string): InstanceType<typeof OAuthProvider> {
       defaultHandler: accessHandler,
       authorizeEndpoint: "/authorize",
       tokenEndpoint: "/token",
-      clientRegistrationEndpoint: "/register",
+      clientRegistrationEndpoint: REGISTER_PATH,
       resourceMetadata: {
         resource: `${origin}${MCP_PATH}`,
         authorization_servers: [origin],
@@ -52,15 +53,35 @@ function providerFor(origin: string): InstanceType<typeof OAuthProvider> {
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+/**
+ * Client registration is open (MCP requires it) and each one writes to KV, so a single
+ * IP could burn the KV free-plan write quota. Returns a 429 response when the caller
+ * is over the limit, or null to continue. Without the binding, nothing is limited.
+ */
+async function registerRateLimit(request: Request, env: Env): Promise<Response | null> {
+  if (!env.REGISTER_LIMITER) return null;
+  const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const { success } = await env.REGISTER_LIMITER.limit({ key: `register:${ip}` });
+  if (success) return null;
+  return new Response(
+    JSON.stringify({ error: "too_many_requests", error_description: "Too many client registrations. Try again in a minute." }),
+    { status: 429, headers: { "content-type": "application/json", "retry-after": "60" } },
+  );
+}
+
 export default {
-  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     // OAuth requires HTTPS (and the provider rejects http resources outside loopback).
     if (url.protocol === "http:" && !LOOPBACK.has(url.hostname) && !url.hostname.endsWith(".localhost")) {
       url.protocol = "https:";
-      return Promise.resolve(Response.redirect(url.href, 308));
+      return Response.redirect(url.href, 308);
+    }
+    if (request.method === "POST" && url.pathname === REGISTER_PATH) {
+      const limited = await registerRateLimit(request, env);
+      if (limited) return limited;
     }
     // URL.origin is already lowercased (scheme + host), as the library requires.
-    return Promise.resolve(providerFor(url.origin).fetch(request, env, ctx));
+    return providerFor(url.origin).fetch(request, env, ctx);
   },
 };
